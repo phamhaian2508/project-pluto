@@ -76,17 +76,17 @@ Các test lập lịch trong internal/lab kiểm tra approve độc lập, giao 
 go test ./internal/lab -run '^(TestGroupedApproveIndependentRunsInParallelAndTipSplits|TestPredictedOCCWaitsForHotPoolPredecessorWhileOtherPoolRuns|TestPredictedOCCSharedRecipientDifferentPoolsConflictCaughtByOCC)$' -count=1 -v
 ~~~
 
-## 4. So sánh hiệu năng tuần tự với OCC trên tải độc lập
+## 4. So sánh hiệu năng Sequential với Parallel trên tải độc lập
 
-Báo cáo dưới đây đo các giao dịch chuyển coin có sender và recipient tách biệt, trên cùng workload và trạng thái đầu vào. Nó so Sequential với OCC cửa sổ trượt ở chế độ tự điều chỉnh và các mức 1, 2, 4, 8 worker. Sáu cỡ block (32, 64, 128, 256, 512, 1.024 giao dịch) giúp tìm khoảng hòa vốn trong dải đã đo. Mỗi dòng thời gian là trung vị của 5 mẫu, mỗi mẫu chạy 5 block; thời gian chỉ tính `ExecuteBlock`, không tính tạo DB, đồng thuận, RPC hoặc P2P. Mỗi kết quả vẫn được kiểm tra với Sequential và Geth tích hợp.
+Báo cáo đo các giao dịch chuyển coin độc lập trên cùng workload và trạng thái đầu vào. Nó so Sequential với `Parallel auto` và Parallel có 1, 2, 4, 8 worker tại ba cỡ block: 128, 512 và 1.024 giao dịch. Mỗi dòng thời gian là trung vị của 5 mẫu, mỗi mẫu chạy 5 block; thời gian chỉ tính `ExecuteBlock`, không tính tạo DB, đồng thuận, RPC hoặc P2P. Mỗi kết quả được kiểm tra với Sequential và Geth tích hợp.
 
-Cuối báo cáo, `OBSERVED BREAK-EVEN` in cỡ workload nhỏ nhất trong các mức đã lấy mẫu mà OCC có trung vị nhanh hơn Sequential và độ biến thiên của cả hai không vượt 10%. Đây là điểm giao nhau quan sát trên lưới cỡ block đã thử, không phải ngưỡng phổ quát hay giá trị nội suy. Báo cáo cũng in Go, hệ điều hành, CPU và `GOMAXPROCS`; giữ nguyên đầu ra đó khi đưa số liệu vào đồ án.
+Báo cáo in mức sử dụng worker, số lần abort/retry và đánh giá độ ổn định của thời gian đo. Đây là báo cáo của cấu hình Parallel trong test, không phải phép đo OCC cửa sổ trượt; không dùng kết quả này để khẳng định hiệu năng của một cấu hình executor khác. Báo cáo cũng in phiên bản Go, hệ điều hành, CPU và `GOMAXPROCS`; giữ nguyên đầu ra đó khi đưa số liệu vào đồ án.
 
 ~~~powershell
 go test ./test/harness -run '^TestSequentialParallelPerformanceReport$' -count=1 -v
 ~~~
 
-Lệnh này tạo bảng minh chứng Sequential/OCC cho tải độc lập và điểm hòa vốn quan sát được. Các lệnh tiếp theo tập trung vào tranh chấp hợp đồng và Access List:
+Lệnh này tạo bảng minh chứng Sequential/Parallel cho tải độc lập. Các lệnh tiếp theo tập trung vào tranh chấp hợp đồng và Access List:
 
 ~~~powershell
 # Nhiều giao dịch tranh chấp cùng hợp đồng/Counter

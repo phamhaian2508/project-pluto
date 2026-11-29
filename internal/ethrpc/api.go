@@ -7,7 +7,10 @@ import (
 	"fmt"
 	"math/big"
 	"sort"
+	"sync"
+	"time"
 
+	coretypes "github.com/cometbft/cometbft/rpc/core/types"
 	cmttypes "github.com/cometbft/cometbft/types"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
@@ -22,9 +25,24 @@ import (
 var rpcChainID = big.NewInt(plutoconfig.EVMChainID)
 var suggestedPriorityFee = new(big.Int).SetUint64(1_000_000_000) // 1 gwei
 
+const (
+	// CometBFT giới hạn số giao dịch trả về trong một trang mempool; dùng mức tối đa để tính nonce chờ.
+	pendingNonceMempoolLimit = 100
+	// Chờ ngắn để giao dịch nonce trước được chốt nếu MetaMask gửi giao dịch kế tiếp quá sớm.
+	pendingNonceCommitWait   = 15 * time.Second
+	transactionRetryInterval = 100 * time.Millisecond
+)
+
+type unconfirmedTxSource interface {
+	UnconfirmedTxs(context.Context, *int) (*coretypes.ResultUnconfirmedTxs, error)
+}
+
 type EthAPI struct {
 	app         *app.App
 	broadcaster TxBroadcaster
+	// Các khóa phân mảnh tuần tự hóa giao dịch cùng ví mà không phải giữ một map
+	// địa chỉ ví tăng không giới hạn trong tiến trình RPC chạy lâu dài.
+	sendLocks [64]sync.Mutex
 }
 
 type NetAPI struct {
@@ -73,9 +91,22 @@ func (api *EthAPI) SendRawTransaction(ctx context.Context, raw hexutil.Bytes) (c
 	if api.broadcaster == nil {
 		return common.Hash{}, errors.New("transaction broadcasting is unavailable")
 	}
+	var tx *types.Transaction
+	var sender common.Address
+	var senderLock *sync.Mutex
+	decoded := new(types.Transaction)
+	if err := decoded.UnmarshalBinary(raw); err == nil && decoded.Protected() && decoded.ChainId().Cmp(api.chainID()) == 0 {
+		if recovered, err := types.Sender(types.LatestSignerForChainID(api.chainID()), decoded); err == nil {
+			tx = decoded
+			sender = recovered
+			senderLock = &api.sendLocks[int(sender[len(sender)-1])%len(api.sendLocks)]
+			senderLock.Lock()
+			defer senderLock.Unlock()
+		}
+	}
 	// eth_sendRawTransaction nhận giao dịch đã ký ở ngoài node. Pluto giữ nguyên
 	// bytes Ethereum và gửi chúng đến CometBFT; ở bước này CometBFT chỉ chạy CheckTx.
-	result, err := api.broadcaster.BroadcastTxSync(ctx, cmttypes.Tx(raw))
+	result, err := api.broadcastWithNonceWait(ctx, raw, tx, sender)
 	if err != nil {
 		return common.Hash{}, fmt.Errorf("broadcast transaction: %w", err)
 	}
@@ -89,6 +120,129 @@ func (api *EthAPI) SendRawTransaction(ctx context.Context, raw hexutil.Bytes) (c
 	}
 	// Hash trả về là Ethereum transaction hash = Keccak256(raw transaction).
 	return crypto.Keccak256Hash(raw), nil
+}
+
+// broadcastWithNonceWait xử lý trường hợp giao dịch nonce kế tiếp được gửi khi
+// giao dịch nonce trước đã vào mempool nhưng chưa được Commit. CheckTx chỉ nhìn
+// trạng thái đã Commit nên sẽ tạm từ chối giao dịch kế tiếp; nếu mempool của node
+// có đủ chuỗi nonce đứng trước, chờ Commit rồi gửi lại giao dịch đã ký nguyên vẹn.
+func (api *EthAPI) broadcastWithNonceWait(ctx context.Context, raw hexutil.Bytes, tx *types.Transaction, sender common.Address) (*coretypes.ResultBroadcastTx, error) {
+	result, err := api.broadcaster.BroadcastTxSync(ctx, cmttypes.Tx(raw))
+	if err != nil || result == nil || result.Code == 0 || !isNonceTooHigh(result.Log) {
+		return result, err
+	}
+	if api.app == nil || tx == nil {
+		return result, nil
+	}
+
+	committedNonce := api.app.Nonce(sender)
+	if tx.Nonce() < committedNonce {
+		return result, nil
+	}
+	if tx.Nonce() == committedNonce {
+		// Giao dịch nonce trước có thể vừa được Commit sau khi CheckTx từ chối
+		// lần đầu. Khi nonce đã đúng với trạng thái mới, gửi lại ngay.
+		return api.broadcaster.BroadcastTxSync(ctx, cmttypes.Tx(raw))
+	}
+	pendingNonce, err := api.pendingNonce(ctx, sender)
+	// Chỉ đợi khi mempool có chuỗi giao dịch liên tục đứng trước giao dịch này.
+	// Nếu nonce bị nhảy cóc hoặc không có giao dịch trước đang chờ, trả lỗi gốc ngay.
+	if err != nil || pendingNonce != tx.Nonce() {
+		return result, nil
+	}
+
+	timer := time.NewTimer(pendingNonceCommitWait)
+	defer timer.Stop()
+	ticker := time.NewTicker(transactionRetryInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return result, nil
+		case <-timer.C:
+			return result, nil
+		case <-ticker.C:
+			committedNonce = api.app.Nonce(sender)
+			if committedNonce > tx.Nonce() {
+				// Một giao dịch khác đã dùng nonce này trong lúc chờ.
+				return result, nil
+			}
+			if committedNonce == tx.Nonce() {
+				return api.broadcaster.BroadcastTxSync(ctx, cmttypes.Tx(raw))
+			}
+			pendingNonce, err = api.pendingNonce(ctx, sender)
+			if err != nil || pendingNonce != tx.Nonce() {
+				// Giao dịch đứng trước đã rời mempool mà nonce vẫn chưa Commit.
+				return result, nil
+			}
+		}
+	}
+}
+
+func isNonceTooHigh(log string) bool {
+	var got, want uint64
+	_, err := fmt.Sscanf(log, "invalid nonce: got %d, want %d", &got, &want)
+	return err == nil && got > want
+}
+
+func (api *EthAPI) pendingNonce(ctx context.Context, address common.Address) (uint64, error) {
+	committedNonce := api.app.Nonce(address)
+	source, ok := api.broadcaster.(unconfirmedTxSource)
+	if !ok {
+		// Broadcaster dùng trong các harness cũ có thể không cung cấp mempool.
+		return committedNonce, nil
+	}
+
+	limit := pendingNonceMempoolLimit
+	result, err := source.UnconfirmedTxs(ctx, &limit)
+	if err != nil {
+		return committedNonce, fmt.Errorf("read CometBFT mempool for pending nonce: %w", err)
+	}
+	if result == nil {
+		return committedNonce, errors.New("CometBFT returned an empty mempool response")
+	}
+	// Nonce tài khoản có thể tăng trong lúc CometBFT trả snapshot mempool. Đọc lại
+	// trạng thái đã Commit để giao dịch vừa được chốt và gỡ khỏi mempool không làm
+	// RPC trả nhầm nonce cũ.
+	if latestNonce := api.app.Nonce(address); latestNonce > committedNonce {
+		committedNonce = latestNonce
+	}
+	if result.Total > len(result.Txs) {
+		// UnconfirmedTxs không có phân trang; khi chỉ đọc được một phần mempool,
+		// dùng nonce đã Commit thay vì suy đoán từ danh sách chưa đầy đủ.
+		return committedNonce, nil
+	}
+
+	pending := make(map[uint64]struct{})
+	signer := types.LatestSignerForChainID(api.chainID())
+	for _, encoded := range result.Txs {
+		tx := new(types.Transaction)
+		if err := tx.UnmarshalBinary(encoded); err != nil || tx.ChainId().Cmp(api.chainID()) != 0 {
+			continue
+		}
+		sender, err := types.Sender(signer, tx)
+		if err != nil || sender != address || tx.Nonce() < committedNonce {
+			continue
+		}
+		pending[tx.Nonce()] = struct{}{}
+	}
+
+	next := committedNonce
+	for {
+		if _, exists := pending[next]; !exists {
+			// Đọc lại lần cuối vì block có thể Commit trong lúc quét trang mempool.
+			if latestNonce := api.app.Nonce(address); latestNonce > next {
+				next = latestNonce
+				continue
+			}
+			return next, nil
+		}
+		if next == ^uint64(0) {
+			return next, errors.New("pending nonce overflow")
+		}
+		next++
+	}
 }
 
 type FeeHistoryResult struct {
@@ -245,9 +399,18 @@ func (api *EthAPI) GetBalance(address common.Address, block *gethrpc.BlockNumber
 	return (*hexutil.Big)(api.app.Balance(address)), nil
 }
 
-func (api *EthAPI) GetTransactionCount(address common.Address, block *gethrpc.BlockNumberOrHash) (hexutil.Uint64, error) {
+func (api *EthAPI) GetTransactionCount(ctx context.Context, address common.Address, block *gethrpc.BlockNumberOrHash) (hexutil.Uint64, error) {
 	if err := api.requireLatest(block); err != nil {
 		return 0, err
+	}
+	if block != nil {
+		if number, ok := block.Number(); ok && number == gethrpc.PendingBlockNumber {
+			nonce, err := api.pendingNonce(ctx, address)
+			if err != nil {
+				return 0, err
+			}
+			return hexutil.Uint64(nonce), nil
+		}
 	}
 	return hexutil.Uint64(api.app.Nonce(address)), nil
 }
