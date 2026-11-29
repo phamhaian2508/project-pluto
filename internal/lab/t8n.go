@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -76,7 +77,10 @@ func ResolveEVMBin(explicit string) (string, error) {
 	if info.IsDir() {
 		return "", fmt.Errorf("evm binary path is a directory: %s", candidate)
 	}
-	if info.Mode()&0o111 == 0 {
+	// Windows exposes executable capability through the file extension and
+	// CreateProcess, not Unix execute permission bits. A valid .exe therefore
+	// commonly has no 0111 bits in os.Stat().
+	if runtime.GOOS != "windows" && info.Mode()&0o111 == 0 {
 		return "", fmt.Errorf("evm binary is not executable: %s", candidate)
 	}
 	return candidate, nil
