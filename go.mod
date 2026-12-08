@@ -1,6 +1,6 @@
 module github.com/phamhaian2508/project-pluto
 
-go 1.24.1
+go 1.27.1
 
 require (
 	github.com/cockroachdb/pebble v1.1.5

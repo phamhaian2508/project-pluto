@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math/big"
 	"sort"
 	"sync"
@@ -91,6 +92,7 @@ func (api *EthAPI) SendRawTransaction(ctx context.Context, raw hexutil.Bytes) (c
 	if api.broadcaster == nil {
 		return common.Hash{}, errors.New("transaction broadcasting is unavailable")
 	}
+	txHash := crypto.Keccak256Hash(raw)
 	var tx *types.Transaction
 	var sender common.Address
 	var senderLock *sync.Mutex
@@ -104,10 +106,26 @@ func (api *EthAPI) SendRawTransaction(ctx context.Context, raw hexutil.Bytes) (c
 			defer senderLock.Unlock()
 		}
 	}
+	attrs := []any{"tx_hash", txHash.Hex()}
+	if tx != nil {
+		attrs = append(attrs, "sender", sender.Hex(), "nonce", tx.Nonce(), "chain_id", tx.ChainId().String(), "tx_type", tx.Type())
+	}
+	slog.Info("eth_sendRawTransaction received", attrs...)
+
 	// eth_sendRawTransaction nhận giao dịch đã ký ở ngoài node. Pluto giữ nguyên
 	// bytes Ethereum và gửi chúng đến CometBFT; ở bước này CometBFT chỉ chạy CheckTx.
 	result, err := api.broadcastWithNonceWait(ctx, raw, tx, sender)
 	if err != nil {
+		attrs := []any{"tx_hash", txHash.Hex(), "error", err}
+		if tx != nil {
+			attrs = append(attrs, "sender", sender.Hex(), "nonce", tx.Nonce())
+		}
+		slog.Error("eth_sendRawTransaction broadcast failed", attrs...)
+		return common.Hash{}, fmt.Errorf("broadcast transaction: %w", err)
+	}
+	if result == nil {
+		err := errors.New("CometBFT returned an empty broadcast response")
+		slog.Error("eth_sendRawTransaction broadcast failed", "tx_hash", txHash.Hex(), "sender", sender.Hex(), "error", err)
 		return common.Hash{}, fmt.Errorf("broadcast transaction: %w", err)
 	}
 	// Code != 0 nghĩa là mempool/CheckTx từ chối giao dịch. Code == 0 chỉ xác nhận
@@ -116,10 +134,16 @@ func (api *EthAPI) SendRawTransaction(ctx context.Context, raw hexutil.Bytes) (c
 		if result.Log == "" {
 			result.Log = fmt.Sprintf("CheckTx rejected transaction with code %d", result.Code)
 		}
+		attrs := []any{"tx_hash", txHash.Hex(), "code", result.Code, "log", result.Log}
+		if tx != nil {
+			attrs = append(attrs, "sender", sender.Hex(), "nonce", tx.Nonce())
+		}
+		slog.Error("eth_sendRawTransaction rejected by CheckTx", attrs...)
 		return common.Hash{}, errors.New(result.Log)
 	}
+	slog.Info("eth_sendRawTransaction accepted by CheckTx", append(attrs, "code", result.Code)...)
 	// Hash trả về là Ethereum transaction hash = Keccak256(raw transaction).
-	return crypto.Keccak256Hash(raw), nil
+	return txHash, nil
 }
 
 // broadcastWithNonceWait xử lý trường hợp giao dịch nonce kế tiếp được gửi khi
@@ -771,9 +795,14 @@ func (api *EthAPI) requireLatest(block *gethrpc.BlockNumberOrHash) error {
 		if err != nil {
 			return err
 		}
-		// chỉ phục vụ snapshot state tại head hiện tại; từ chối cả block quá khứ (< head) lẫn tương lai (> head)
-		if resolved != api.app.CurrentHeight() {
-			return errors.New("historical state is not available")
+		// Pluto currently retains only the committed head state for state queries.
+		// Wallets may still send a recently cached block number while estimating
+		// or preparing a transaction. For an older block, serve the current head
+		// snapshot (the state these read methods use) instead of making MetaMask
+		// fail with an opaque internal JSON-RPC error. Do not reinterpret a future
+		// block number as the head.
+		if resolved > api.app.CurrentHeight() {
+			return fmt.Errorf("state at future block %d is not available (head %d)", resolved, api.app.CurrentHeight())
 		}
 		return nil
 	}

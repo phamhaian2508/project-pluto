@@ -29,6 +29,8 @@ if (-not (Test-Path -LiteralPath $networkPath -PathType Leaf)) {
     throw "Pluto validator network not found at $rootPath. Run .\scripts\setup-pluto-network.ps1 first."
 }
 $network = Get-Content -LiteralPath $networkPath -Raw | ConvertFrom-Json
+if ($ChainId -le 0) { $ChainId = [long]$network.evm_chain_id }
+if ($ChainId -le 0) { throw "Network EVM chain ID must be positive, got $ChainId." }
 $selectedNodes = @($network.nodes)
 if ($Node) {
     $selectedNodes = @($selectedNodes | Where-Object { $_.name -eq $Node })
@@ -41,16 +43,35 @@ if (Test-Path -LiteralPath $manifestPath -PathType Leaf) {
     $records = @($old.nodes)
 }
 
-if ($Rebuild) {
+$buildRequired = $Rebuild -or -not (Test-Path -LiteralPath $binary -PathType Leaf)
+if (-not $buildRequired) {
+    $binaryTime = (Get-Item -LiteralPath $binary).LastWriteTimeUtc
+    $buildInputs = @()
+    foreach ($sourceRoot in @("cmd", "internal")) {
+        $sourcePath = Join-Path $repoRoot $sourceRoot
+        if (Test-Path -LiteralPath $sourcePath -PathType Container) {
+            $buildInputs += Get-ChildItem -LiteralPath $sourcePath -Recurse -File -Filter "*.go"
+        }
+    }
+    foreach ($buildFile in @("go.mod", "go.sum")) {
+        $buildPath = Join-Path $repoRoot $buildFile
+        if (Test-Path -LiteralPath $buildPath -PathType Leaf) {
+            $buildInputs += Get-Item -LiteralPath $buildPath
+        }
+    }
+    $buildRequired = @($buildInputs | Where-Object { $_.LastWriteTimeUtc -gt $binaryTime }).Count -gt 0
+    if ($buildRequired) {
+        Write-Host "Go sources or dependencies are newer than $binary; rebuilding plutod.exe."
+    }
+}
+
+if ($buildRequired) {
     foreach ($record in $records) {
         $proc = Get-CimInstance Win32_Process -Filter "ProcessId = $($record.pid)" -ErrorAction SilentlyContinue
         if ($proc -and $proc.ExecutablePath -eq [System.IO.Path]::GetFullPath($record.binary) -and $proc.CommandLine.Contains([System.IO.Path]::GetFullPath($record.home))) {
             throw "Stop managed node '$($record.name)' before rebuilding its executable: .\scripts\stop-pluto-network.ps1"
         }
     }
-}
-
-if ($Rebuild -or -not (Test-Path -LiteralPath $binary -PathType Leaf)) {
     New-Item -ItemType Directory -Force -Path $binaryDir | Out-Null
     Push-Location $repoRoot
     try {
@@ -115,27 +136,48 @@ foreach ($entry in $selectedNodes) {
 $manifest = [PSCustomObject]@{ nodes = @($records) }
 $manifest | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $manifestPath -Encoding utf8
 
+$expectedChainId = $ChainId
+$expectedChainIdHex = "0x" + [Convert]::ToString($expectedChainId, 16)
+$ethChainIdBody = '{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]}'
+
 foreach ($entry in $selectedNodes) {
     $ready = $false
     for ($attempt = 0; $attempt -lt 60; $attempt++) {
         try {
-            $null = Invoke-RestMethod -Uri "$($entry.comet_rpc)/status" -TimeoutSec 2
+            $status = Invoke-RestMethod -Uri "$($entry.comet_rpc)/status" -TimeoutSec 2
+            if ($status.result.sync_info.catching_up) { throw "$($entry.name) is still catching up." }
+            $ethInfo = Invoke-RestMethod -Uri $entry.ethereum_rpc -Method Post -ContentType "application/json" -Body $ethChainIdBody -TimeoutSec 2
+            if ($ethInfo.error -or [string]$ethInfo.result -ne $expectedChainIdHex) {
+                throw "$($entry.name) Ethereum RPC is not ready on chain $expectedChainIdHex."
+            }
             $ready = $true
             break
         }
         catch { Start-Sleep -Milliseconds 500 }
     }
     if (-not $ready) {
+        if ($Node) { throw "$($entry.name) did not become ready on CometBFT and Ethereum RPC. Read logs under $rootPath\logs." }
         Write-Warning "$($entry.name) RPC is not ready yet. Read logs under $rootPath\logs."
     }
 }
 
 if (-not $Node) {
     $networkReady = $false
+    $requiredPeers = [Math]::Max(0, $selectedNodes.Count - 1)
     for ($attempt = 0; $attempt -lt 60; $attempt++) {
         try {
             $snapshots = @()
             foreach ($entry in $selectedNodes) {
+                $status = Invoke-RestMethod -Uri "$($entry.comet_rpc)/status" -TimeoutSec 2
+                if ($status.result.sync_info.catching_up) { throw "$($entry.name) is still catching up." }
+                $netInfo = Invoke-RestMethod -Uri "$($entry.comet_rpc)/net_info" -TimeoutSec 2
+                if ([int]$netInfo.result.n_peers -lt $requiredPeers) {
+                    throw "$($entry.name) has $($netInfo.result.n_peers) P2P peers; expected at least $requiredPeers."
+                }
+                $ethInfo = Invoke-RestMethod -Uri $entry.ethereum_rpc -Method Post -ContentType "application/json" -Body $ethChainIdBody -TimeoutSec 2
+                if ($ethInfo.error -or [string]$ethInfo.result -ne $expectedChainIdHex) {
+                    throw "$($entry.name) Ethereum RPC is not ready on chain $expectedChainIdHex."
+                }
                 $response = Invoke-RestMethod -Uri "$($entry.comet_rpc)/abci_info" -TimeoutSec 2
                 $snapshots += [PSCustomObject]@{ Name = $entry.name; Url = $entry.comet_rpc; Height = [long]$response.result.response.last_block_height }
             }
@@ -148,7 +190,7 @@ if (-not $Node) {
             }
             if (@($hashes | Select-Object -Unique).Count -eq 1) {
                 $networkReady = $true
-                Write-Host "Four-validator network ready at common CometBFT height $commonHeight; AppHash matches."
+                Write-Host "Validator network ready: Ethereum RPCs respond on chain $expectedChainIdHex, nodes are caught up with at least $requiredPeers peers, and AppHash matches at height $commonHeight."
                 break
             }
         }

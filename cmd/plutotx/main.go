@@ -26,11 +26,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
-	plutoconfig "github.com/phamhaian2508/project-pluto/internal/config"
 )
-
-// Phải khớp với chainID trong internal/app/app.go
-const chainID = plutoconfig.EVMChainID
 
 func cometRPCURL() string {
 	if value := os.Getenv("PLUTO_COMET_RPC_URL"); value != "" {
@@ -75,6 +71,57 @@ func rpcGet(method string, params url.Values) (json.RawMessage, error) {
 		return nil, fmt.Errorf("RPC lỗi: %s %s", r.Error.Message, r.Error.Data)
 	}
 	return r.Result, nil
+}
+
+// ethRPC gọi Ethereum JSON-RPC không tham số. Chain ID được đọc từ đúng endpoint
+// Ethereum đang cấu hình, thay vì giả định mọi mạng Pluto đều dùng cùng một ID.
+func ethRPC(method string) (json.RawMessage, error) {
+	body, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  method,
+		"params":  []any{},
+	})
+	if err != nil {
+		return nil, err
+	}
+	request, err := http.NewRequest(http.MethodPost, ethRPCURL(), strings.NewReader(string(body)))
+	if err != nil {
+		return nil, err
+	}
+	request.Header.Set("Content-Type", "application/json")
+	response, err := (&http.Client{Timeout: 10 * time.Second}).Do(request)
+	if err != nil {
+		return nil, fmt.Errorf("cannot connect to Ethereum RPC %s: %w", ethRPCURL(), err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
+		return nil, fmt.Errorf("Ethereum RPC %s returned HTTP %s", ethRPCURL(), response.Status)
+	}
+	var result rpcResponse
+	if err := json.NewDecoder(response.Body).Decode(&result); err != nil {
+		return nil, fmt.Errorf("invalid Ethereum RPC response: %w", err)
+	}
+	if result.Error != nil {
+		return nil, fmt.Errorf("Ethereum RPC %s failed: %s", method, result.Error.Message)
+	}
+	return result.Result, nil
+}
+
+func fetchChainID() *big.Int {
+	result, err := ethRPC("eth_chainId")
+	if err != nil {
+		fatal("could not read chain ID from Ethereum RPC; set PLUTO_ETH_RPC_URL", err)
+	}
+	var encoded string
+	if err := json.Unmarshal(result, &encoded); err != nil {
+		fatal("invalid chain ID returned by Ethereum RPC", err)
+	}
+	chainID, ok := new(big.Int).SetString(strings.TrimPrefix(encoded, "0x"), 16)
+	if !ok || chainID.Sign() <= 0 {
+		fatal("invalid chain ID returned by Ethereum RPC", fmt.Errorf("%q", encoded))
+	}
+	return chainID
 }
 
 // query gọi ABCI Query của ứng dụng (đường dẫn: "balance" hoặc "nonce").
@@ -171,7 +218,8 @@ func cmdSend(args []string) {
 		To:       &to,
 		Value:    value,
 	})
-	signed, err := types.SignTx(tx, types.LatestSignerForChainID(big.NewInt(chainID)), key)
+	networkChainID := fetchChainID()
+	signed, err := types.SignTx(tx, types.LatestSignerForChainID(networkChainID), key)
 	if err != nil {
 		fmt.Println("Ký tx lỗi:", err)
 		os.Exit(1)
@@ -310,7 +358,8 @@ func fetchGasPrice() *big.Int {
 }
 
 func submitSignedTx(tx *types.Transaction, key *ecdsa.PrivateKey, after func()) {
-	signed, err := types.SignTx(tx, types.LatestSignerForChainID(big.NewInt(chainID)), key)
+	networkChainID := fetchChainID()
+	signed, err := types.SignTx(tx, types.LatestSignerForChainID(networkChainID), key)
 	if err != nil {
 		fatal("transaction signing failed", err)
 	}

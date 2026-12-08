@@ -186,7 +186,7 @@ func TestStateReadRejectsBlockBeyondHead(t *testing.T) {
 	}
 }
 
-func TestStateReadRejectsHistoricalBlockAndGenesisBlockStaysFixed(t *testing.T) {
+func TestStateReadUsesHeadForOlderBlockAndGenesisBlockStaysFixed(t *testing.T) {
 	application, key, _ := rpcTestApp(t)
 	server, err := New(application)
 	if err != nil {
@@ -219,10 +219,14 @@ func TestStateReadRejectsHistoricalBlockAndGenesisBlockStaysFixed(t *testing.T) 
 		t.Fatal(err)
 	}
 
-	// truy vấn state quá khứ (0x0 khi head=1) phải báo lỗi thay vì trả nhầm state block 1
+	// RPC chỉ giữ state ở head. Với block cũ được MetaMask cache, các phép đọc
+	// state dùng head hiện tại để quá trình chuẩn bị giao dịch không bị lỗi RPC.
 	historical := rpcRequest(t, httpServer.URL, "eth_getBalance", []any{to, "0x0"})
-	if historical.Error == nil {
-		t.Fatalf("expected historical block error for 0x0 at head 1, got result %s", historical.Result)
+	if historical.Error != nil {
+		t.Fatalf("older block state read should use the current head: %+v", historical.Error)
+	}
+	if string(historical.Result) != `"0x5"` {
+		t.Fatalf("older block state read returned %s, want current head balance 0x5", historical.Result)
 	}
 
 	// block 0 phải giữ nguyên hash và stateRoot genesis sau khi chain tiến lên block 1

@@ -167,7 +167,7 @@ func resumableGethVersionAvailable() bool {
 		if !ok {
 			return
 		}
-		// Go 1.24.1 test binaries can omit the dependency list from build info.
+		// Some Go test binaries can omit the dependency list from build info.
 		// go.mod pins geth in that case; still check the runtime layout before
 		// using the private interpreter adapter.
 		if len(info.Deps) == 0 {
