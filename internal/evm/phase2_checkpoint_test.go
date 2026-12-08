@@ -131,7 +131,7 @@ func buildDirectSStoreCode(rounds int, slot byte) []byte {
 	code = append(code,
 		0x5f, 0x35, // CALLDATALOAD(0) -> value
 		0x60, slot, // slot
-		0x55, // SSTORE(slot, value) — KHÔNG có SLOAD trước đó!
+		0x55,                   // SSTORE(slot, value) — KHÔNG có SLOAD trước đó!
 		0x60, 0x20, 0x5f, 0xa0, // LOG0(0, 32) phát digest
 		0x60, 0x20, 0x5f, 0xf3, // RETURN(0, 32)
 	)
@@ -1309,6 +1309,49 @@ func TestCheckpointStoreAccountingOverflowAndConcurrency(t *testing.T) {
 	// 4. Stress test cạnh tranh nhiều goroutine (kiểm tra với -race)
 	const budget uint64 = 4096
 	const itemSize uint64 = 512
+
+	// Tạo tranh chấp có kiểm soát: mọi goroutine bắt đầu Reserve cùng một lúc,
+	// và các reservation thành công được giữ lại cho tới khi cả 16 lần Reserve
+	// hoàn tất. Vì chỉ có chỗ cho 8 checkpoint, ít nhất 8 lần Reserve phải bị bỏ.
+	contentionStore := NewCheckpointStore(budget)
+	const contenders = 16
+	ready := sync.WaitGroup{}
+	ready.Add(contenders)
+	var attempted sync.WaitGroup
+	attempted.Add(contenders)
+	var contentionWorkers sync.WaitGroup
+	contentionWorkers.Add(contenders)
+	startReservations := make(chan struct{})
+	releaseReservations := make(chan struct{})
+	for i := 0; i < contenders; i++ {
+		go func() {
+			defer contentionWorkers.Done()
+			ready.Done()
+			<-startReservations
+			id, ok := contentionStore.Reserve(itemSize)
+			attempted.Done()
+			if ok {
+				<-releaseReservations
+				contentionStore.CancelReservation(id)
+			}
+		}()
+	}
+	ready.Wait()
+	close(startReservations)
+	attempted.Wait()
+	close(releaseReservations)
+	contentionWorkers.Wait()
+	contentionUsed, contentionPeak, _, contentionSkipped := contentionStore.Stats()
+	if contentionPeak > budget {
+		t.Fatalf("contention exceeded budget: peak=%d > budget=%d", contentionPeak, budget)
+	}
+	if contentionSkipped == 0 {
+		t.Fatal("expected synchronized contention to trigger budget skips")
+	}
+	if contentionUsed != 0 {
+		t.Fatalf("synchronized contention leaked reserved bytes: used=%d", contentionUsed)
+	}
+
 	st := NewCheckpointStore(budget)
 	var wg sync.WaitGroup
 	for g := 0; g < 16; g++ {
@@ -1337,15 +1380,12 @@ func TestCheckpointStoreAccountingOverflowAndConcurrency(t *testing.T) {
 		}()
 	}
 	wg.Wait()
-	used, peak, _, skipped := st.Stats()
+	used, peak, _, _ := st.Stats()
 	if peak > budget {
 		t.Fatalf("budget exceeded: peak=%d > budget=%d", peak, budget)
 	}
 	if used != 0 {
 		t.Fatalf("leaked bytes after all workers finished: used=%d", used)
-	}
-	if skipped == 0 {
-		t.Fatalf("expected contention to trigger budget skips")
 	}
 }
 
