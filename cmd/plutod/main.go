@@ -4,6 +4,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -191,6 +192,18 @@ func main() {
 		homeDir = os.ExpandEnv("$HOME/.plutod")
 	}
 
+	logDir := filepath.Join(homeDir, "logs")
+	if err := os.MkdirAll(logDir, 0755); err != nil {
+		panic(fmt.Errorf("create log directory %s: %w", logDir, err))
+	}
+	logFile, err := os.OpenFile(filepath.Join(logDir, "ethrpc.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644)
+	if err != nil {
+		panic(fmt.Errorf("open node log: %w", err))
+	}
+	defer logFile.Close()
+	logOutput := io.MultiWriter(os.Stdout, logFile)
+	slog.SetDefault(slog.New(slog.NewTextHandler(logOutput, nil)))
+
 	// Đọc cấu hình đã lưu trong config.toml; cờ dòng lệnh chỉ ghi đè giá trị được nêu.
 	config, err := plutoconfig.LoadCometConfig(homeDir, logLevel, timeoutCommit)
 	if err != nil {
@@ -214,7 +227,6 @@ func main() {
 
 	// Thiết lập bộ ghi nhật ký cho ứng dụng (Slog).
 	appLogger := slog.New(slog.NewTextHandler(os.Stdout, nil))
-
 	// Tải khóa nút và khóa validator.
 	nodeKey, err := cmtp2p.LoadOrGenNodeKey(config.NodeKeyFile())
 	if err != nil {

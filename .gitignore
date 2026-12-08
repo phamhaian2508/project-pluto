@@ -65,4 +65,15 @@
 
 .pluto-home/
 /.pluto-network/
+/.pluto-network-*/
 /.diag-go-cache/
+
+# Giữ tài liệu dự án bằng tiếng Việt và báo cáo Word đang được biên soạn.
+!/docs/
+/docs/*
+!/docs/*.md
+!/docs/Pluto_Project_Guide_VI.docx
+!/docs/chuong-5-kiem-thu-va-thuc-nghiem-pluto-khong-checkpoint.docx
+
+# Hướng dẫn harness được liên kết trực tiếp từ README gốc.
+!/test/harness/README.md
