@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.20;
 
-// Hợp đồng ERC-20 tối giản (chỉ có transfer/balanceOf), không cần tham số khi triển khai.
+// Token tối giản có metadata để ví đọc, không cần tham số khi triển khai.
 contract Token {
+    string public constant name = "Pluto Token";
+    string public constant symbol = "PTKN";
+    uint8 public constant decimals = 18;
+
     mapping(address => uint256) public balanceOf; // Ô lưu trữ 0.
     uint256 public totalSupply;                   // Ô lưu trữ 1.
 

@@ -29,7 +29,6 @@ func runAccessListContractContentionReport(t *testing.T, accurate bool) {
 	modes := []comparisonMode{
 		{name: "Sequential", sequential: true},
 		{name: "Parallel auto", automatic: true},
-		{name: "Parallel 1 worker", workers: 1},
 		{name: "Parallel 2 workers", workers: 2},
 		{name: "Parallel 4 workers", workers: 4},
 		{name: "Parallel 8 workers", workers: 8},

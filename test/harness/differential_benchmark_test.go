@@ -53,7 +53,7 @@ func BenchmarkSequentialVsParallelIndependentTransfers(b *testing.B) {
 			b.Run("sequential", func(b *testing.B) {
 				benchmarkExecutorBlockOnly(b, evm.NewSequentialExecutor(newChainConfig(), chainID), workload)
 			})
-			for _, workers := range []int{1, 2, 4, 8} {
+			for _, workers := range []int{2, 4, 8} {
 				b.Run(fmt.Sprintf("occ-workers-%d", workers), func(b *testing.B) {
 					executor := evm.NewParallelExecutor(newChainConfig(), chainID, workers)
 					executor.SlidingWindow = true

@@ -72,6 +72,7 @@
 !/docs/
 /docs/*
 !/docs/*.md
+!/docs/*.pdf
 !/docs/Pluto_Project_Guide_VI.docx
 !/docs/chuong-5-kiem-thu-va-thuc-nghiem-pluto-khong-checkpoint.docx
 
