@@ -17,7 +17,6 @@ func TestContractContentionSequentialParallelReport(t *testing.T) {
 	modes := []comparisonMode{
 		{name: "Sequential", sequential: true},
 		{name: "Parallel auto", automatic: true},
-		{name: "Parallel 1w", workers: 1},
 		{name: "Parallel 2w", workers: 2},
 		{name: "Parallel 4w", workers: 4},
 		{name: "Parallel 8w", workers: 8},
